@@ -116,6 +116,11 @@ it is produced from your own `1ST_READ.BIN` by the recompiler. See [docs/BUILDIN
 - **Flycast**, used as the reference for checking the port's output.
 - Fonts: DejaVu Sans Mono (options menu).
 
+## AI disclosure
+
+The port was developed with the help of Claude (Anthropic): the recompiler, runtime, renderer, sound
+emulation and tools, under my direction and with testing on real Vita hardware.
+
 ## Legal
 
 A non-commercial fan project, not affiliated with or endorsed by Spike, Spike Chunsoft or any other owner
