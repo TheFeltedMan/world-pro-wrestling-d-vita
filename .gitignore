@@ -1,0 +1,21 @@
+# Generated from the game's own code by recompiler/regen.py - never commit these
+src/gen/
+src/arm7_nat.c
+src/arm7_hand_tab.h
+src/natstrip.c
+src/native_helpers.inc
+src/native_gen_spark.inc
+src/native_gen_crowd.inc
+# Game files and build output
+wpd/
+vita/build/
+*.vpk
+*.BIN
+*.bin
+*.cue
+*.gdi
+*.cdi
+*.chd
+*.iso
+*.tga
+__pycache__/
