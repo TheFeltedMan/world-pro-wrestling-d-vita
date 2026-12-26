@@ -7,8 +7,14 @@ The port ships no game data. This tool checks your 50-track BIN/CUE dump of Fire
 files the Vita needs (1ST_READ.BIN with the port's 3-byte fix, and tracks 03-50) into a folder that
 you copy to ux0:data/wpd/ on the Vita. Your disc image itself is never changed.
 
+Optional: Spike's downloadable moves. Point --dlc at a folder with your own copies of the move files
+(FIREPROD.Wnn saves as .VMS files, or Flycast/emulator memory card images of 128 KB) and the tool
+packs them into dlc_moves.bin; the port then has those moves from the start, with no memory card.
+They are found in name order and the first file for each move slot is used.
+
 Needs Python 3.8 or newer and nothing else.
-Usage:  python wpd_extract.py "path/to/Fire Pro Wrestling D (Japan).cue"  [--out FOLDER]
+Usage:  python wpd_extract.py "path/to/Fire Pro Wrestling D (Japan).cue"  [--out FOLDER] [--dlc FOLDER]
+        python wpd_extract.py --dlc FOLDER [--out FOLDER]      (only the moves, for an existing copy)
 """
 import argparse
 import hashlib
@@ -190,11 +196,118 @@ def read_root_file(disc, wanted):
     die(f"{wanted} not found on the disc.")
 
 
+# ---------------------------------------------------------------- downloadable moves (--dlc)
+DLC_POOL_ROOM = 0x78000 - 0x800     # the game's pool for card moves (0x8C1F4040), as the port fills it
+DLC_SLOTS = 100
+
+
+def vms_payload(data):
+    """A FIREPROD.Wnn save's move data (VMS header skipped, bytes decoded), or None."""
+    if len(data) < 0x280:
+        return None
+    n = struct.unpack_from("<I", data, 0x48)[0]
+    if n < 0x34 or 0x280 + n > len(data):
+        return None
+    return bytes(~b & 0xFF for b in data[0x280:0x280 + n])
+
+
+def vmu_image_files(d):
+    """[(name, raw file bytes)] of a 128 KB memory card image."""
+    B = 512
+    root = d[255 * B:256 * B]
+    fat_b, _, dir_b, dir_n = struct.unpack_from("<HHHH", root, 0x46)
+    if fat_b > 255 or dir_b > 255 or dir_n > 255:
+        return []
+    fat = struct.unpack_from("<256H", d, fat_b * B)
+    out = []
+    for k in range(dir_n):
+        if dir_b - k < 0:
+            break
+        blk = d[(dir_b - k) * B:(dir_b - k + 1) * B]
+        for e in range(0, B, 32):
+            if blk[e] not in (0x33, 0xCC):
+                continue
+            first = struct.unpack_from("<H", blk, e + 2)[0]
+            size = struct.unpack_from("<H", blk, e + 0x18)[0]
+            data, b = bytearray(), first
+            for _ in range(size):
+                if b > 255:
+                    break
+                data += d[b * B:(b + 1) * B]
+                b = fat[b]
+            out.append((blk[e + 4:e + 16].decode("ascii", "replace").strip(), bytes(data)))
+    return out
+
+
+def dlc_moves(folder):
+    """{slot: (move bytes, source)} from the folder's .VMS files and memory card images."""
+    if not os.path.isdir(folder):
+        die(f"--dlc: {folder} is not a folder.")
+    moves = {}
+    def add(data, src):
+        p = vms_payload(data)
+        if p is None:
+            return
+        slot, size = struct.unpack_from("<HI", p, 2)
+        if slot >= DLC_SLOTS or size < 0x34 or size > len(p) or slot in moves:
+            return
+        moves[slot] = (p[:size], src)
+    for name in sorted(os.listdir(folder), key=str.upper):
+        path = os.path.join(folder, name)
+        if not os.path.isfile(path):
+            continue
+        ext = os.path.splitext(name)[1].upper()
+        if ext == ".VMS":
+            with open(path, "rb") as f:
+                add(f.read(), name)
+        elif os.path.getsize(path) == 128 * 1024:
+            with open(path, "rb") as f:
+                img = f.read()
+            for fname, data in vmu_image_files(img):
+                if fname.startswith("FIREPROD.W"):
+                    add(data, f"{name}:{fname}")
+    return moves
+
+
+def write_dlc(folder, out):
+    moves = dlc_moves(folder)
+    if not moves:
+        die(f"--dlc: no Fire Pro Wrestling D move files (FIREPROD.Wnn) found in {folder}.")
+    offs, pool = [0xFFFFFFFF] * DLC_SLOTS, bytearray()
+    for slot in sorted(moves):
+        p = moves[slot][0]
+        offs[slot] = len(pool)
+        pool += p + bytes(-len(p) & 3)
+    if len(pool) > DLC_POOL_ROOM:
+        die(f"--dlc: the moves take {len(pool)} bytes; the game has room for {DLC_POOL_ROOM}.")
+    os.makedirs(out, exist_ok=True)
+    with open(os.path.join(out, "dlc_moves.bin"), "wb") as f:
+        f.write(b"WPDDLC1\0" + struct.pack(f"<II{DLC_SLOTS}I", len(moves), len(pool), *offs) + pool)
+    for slot in sorted(moves):
+        p, src = moves[slot]
+        try:
+            title = p[8:0x34].split(b"\0")[0].decode("cp932")
+        except UnicodeDecodeError:
+            title = "?"
+        title = "".join(chr(ord(c) - 0xFEE0) if "\uff01" <= c <= "\uff5e" else " " if c == "\u3000" else c for c in title)
+        print(f"     slot {slot:2d}  {title:<30}  {src}")
+    print(f"     dlc_moves.bin: {len(moves)} moves, {len(pool)} bytes")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Builds the game files for the PS Vita port of Fire Pro Wrestling D from your own disc image.")
-    ap.add_argument("disc", help="the disc's .cue file (or the folder with its 50 .bin files)")
+    ap.add_argument("disc", nargs="?", help="the disc's .cue file (or the folder with its 50 .bin files)")
     ap.add_argument("--out", default="wpd", help="output folder (default: ./wpd)")
+    ap.add_argument("--dlc", metavar="FOLDER", help="also pack your own downloadable move files from this folder into dlc_moves.bin")
     args = ap.parse_args()
+    if not args.disc:
+        if not args.dlc:
+            ap.error("give the disc's .cue file (and/or --dlc FOLDER)")
+        print("Fire Pro Wrestling D for PS Vita - downloadable moves")
+        write_dlc(args.dlc, os.path.abspath(args.out))
+        print()
+        print("Done. Copy dlc_moves.bin to ux0:data/wpd/ on your Vita.")
+        return
 
     print("Fire Pro Wrestling D for PS Vita - game file extractor")
     print("Nothing on your disc image is changed; the files are copied into the output folder.")
@@ -252,6 +365,9 @@ def main():
         if os.path.getsize(dst) != os.path.getsize(tracks[n]):
             die(f"copying {dst} failed (disk full?).")
     print("\r     49 files written (1ST_READ.BIN, track03.bin - track50.bin)")
+    if args.dlc:
+        print("     downloadable moves:")
+        write_dlc(args.dlc, out)
     print()
     print("Done. Copy the whole output folder to your Vita as ux0:data/wpd/")
     print("(for example with VitaShell over USB or FTP), then install the VPK and start the game.")

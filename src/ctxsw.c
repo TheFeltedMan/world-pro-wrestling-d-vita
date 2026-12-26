@@ -42,7 +42,7 @@ static int ctx_on(void) {
 #ifdef __vita__
         { FILE *f = fopen("ux0:data/wpd/ctxsw_off.txt", "r"); if (f) { g_ctxsw_on = 0; fclose(f); } }
 #endif
-        fprintf(stderr, "  task switch: %s\n", g_ctxsw_on ? "real context switches (build 227)" : "old model");
+        fprintf(stderr, "  task switch: %s\n", g_ctxsw_on ? "real context switches (build 229)" : "old model");
     }
     return g_ctxsw_on;
 }

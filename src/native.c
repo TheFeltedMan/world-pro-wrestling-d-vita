@@ -1828,3 +1828,34 @@ out:
     F[0] = f0; F[1] = f1; F[2] = f2; F[3] = f3; F[4] = f4; F[5] = f5; F[6] = f6; F[7] = f7; F[8] = f8; F[9] = f9;
     return 1;
 }
+
+/* build 228: Spike's downloadable moves without a memory card. The game's cold-boot autoload (8C03E3D8) copies each FIREPROD.Wnn
+   file it finds on the cards into a 0x78000-byte pool at 8C1F4040 and records a pointer per slot in a table of 100 at 8C1BBA8C
+   (word 100: bytes used); move slots refer to them as 0x800 + nn. Before the autoload runs, this fills the pool and the table from
+   dlc_moves.bin, which wpd_extract.py --dlc packs from the player's own move files; the game then skips card files for filled slots,
+   so cards still add anything else. Nothing happens without the file, or when the table is already in use. The translation runs
+   afterwards either way (returns 0).
+   dlc_moves.bin: "WPDDLC1\0", u32 move count, u32 bytes used, u32 offset[100] into the pool (0xFFFFFFFF = empty), the pool bytes. */
+#define DLC_POOL 0x8C1F4040u
+#define DLC_POOL_SIZE 0x78000u
+#define DLC_TABLE 0x8C1BBA8Cu
+int ovr_8c03e3d8(SH4 *c) {
+    (void)c;
+    uint32_t *tab = (uint32_t *)(g_ram + (DLC_TABLE & 0xFFFFFF));
+    if (tab[100] != 0) return 0;
+    char p[600]; const char *f = getenv("WPD_DLC");
+    if (!f) { const char *d = getenv("WPD_DISC"); snprintf(p, sizeof p, "%s/dlc_moves.bin", d ? d : "."); f = p; }
+    FILE *fp = fopen(f, "rb");
+    if (!fp) return 0;
+    struct { char magic[8]; uint32_t count, used, off[100]; } h;
+    int ok = fread(&h, sizeof h, 1, fp) == 1 && !memcmp(h.magic, "WPDDLC1", 8) && h.used <= DLC_POOL_SIZE - 0x800;
+    for (int s = 0; ok && s < 100; s++) if (h.off[s] != 0xFFFFFFFFu && (h.off[s] >= h.used || (h.off[s] & 3))) ok = 0;
+    if (ok) ok = fread(g_ram + (DLC_POOL & 0xFFFFFF), 1, h.used, fp) == h.used;
+    fclose(fp);
+    if (!ok) { memset(g_ram + (DLC_POOL & 0xFFFFFF), 0, DLC_POOL_SIZE); printf("DLC moves: %s is not a valid dlc_moves.bin, not used\n", f); return 0; }
+    unsigned n = 0;
+    for (int s = 0; s < 100; s++) if (h.off[s] != 0xFFFFFFFFu) { tab[s] = DLC_POOL + h.off[s]; n++; }
+    tab[100] = h.used;
+    printf("DLC moves: %u moves (%u bytes) from %s\n", n, (unsigned)h.used, f);
+    return 0;
+}

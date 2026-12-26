@@ -44,11 +44,58 @@ uint64_t ta_w_cap, ta_w_ring, ta_w_draw;   /* time spent waiting (us): game at t
 static unsigned ta_frames_queued, ta_frames_done;   /* end-of-frame markers sent / handed to the drawing thread (latency limit) */
 static int ta_threaded;    /* 1: a worker thread decodes the stream (ta_submit queues it); end-of-list callbacks then come from the scanner */
 static int list_open;      /* the list type is taken from the first header after an end-of-list; later headers cannot change it */
-void ta_reset(void) { pkn = 0; pkneed = 0; in_strip = 0; sn = 0; list_open = 0; }
+static void clip_reset(void);
+void ta_reset(void) { pkn = 0; pkneed = 0; in_strip = 0; sn = 0; list_open = 0; clip_reset(); }
 
 static float f32(uint32_t w) { float f; memcpy(&f, &w, 4); return f; }
 
+/* build 228: PVR user tile clip. A type-1 parameter sets a rectangle in 32-pixel tiles; a polygon header's PCW bits 17-16 choose
+   2 = draw only inside it, 3 = draw only outside it (0/1 = off). Was ignored: the match settings screen draws the referee below its
+   clip window (y 433+ against a window ending at y 416) and the hardware hides him. Inside mode clips each triangle to the window;
+   outside mode drops triangles that lie entirely inside it (partial overlaps are kept whole). */
+static float clip_x0 = 0.f, clip_y0 = 0.f, clip_x1 = 1e9f, clip_y1 = 1e9f;
+static void clip_reset(void) { clip_x0 = 0.f; clip_y0 = 0.f; clip_x1 = 1e9f; clip_y1 = 1e9f; }
+static void add_tri_raw(const Vtx *a, const Vtx *b, const Vtx *c);
+static Vtx vlerp(const Vtx *a, const Vtx *b, float t) {         /* perspective-correct (z holds 1/w), as the hardware interpolates */
+    Vtx r; r.x = a->x + (b->x - a->x) * t; r.y = a->y + (b->y - a->y) * t; r.z = a->z + (b->z - a->z) * t;
+    float wa = a->z * (1.f - t), wb = b->z * t, iz = r.z != 0.f ? 1.f / r.z : 0.f;
+    if (r.z == 0.f) { wa = 1.f - t; wb = t; iz = 1.f; }
+    r.u = (a->u * wa + b->u * wb) * iz; r.v = (a->v * wa + b->v * wb) * iz;
+    r.col = 0; r.off = 0;
+    for (int s = 0; s < 32; s += 8) {
+        float ca = (float)((a->col >> s) & 255), cb = (float)((b->col >> s) & 255), oa = (float)((a->off >> s) & 255), ob = (float)((b->off >> s) & 255);
+        unsigned c = (unsigned)((ca * wa + cb * wb) * iz + 0.5f), o = (unsigned)((oa * wa + ob * wb) * iz + 0.5f);
+        r.col |= (c > 255 ? 255u : c) << s; r.off |= (o > 255 ? 255u : o) << s;
+    }
+    return r;
+}
+static int clip_edge(const Vtx *in, int n, Vtx *out, int axis, float lim, int keep_ge) {   /* one Sutherland-Hodgman pass */
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        const Vtx *p = &in[i], *q = &in[(i + 1) % n];
+        float pv = axis ? p->y : p->x, qv = axis ? q->y : q->x;
+        int pin = keep_ge ? pv >= lim : pv <= lim, qin = keep_ge ? qv >= lim : qv <= lim;
+        if (pin) out[m++] = *p;
+        if (pin != qin) out[m++] = vlerp(p, q, (lim - pv) / (qv - pv));
+    }
+    return m;
+}
 static void add_tri(const Vtx *a, const Vtx *b, const Vtx *c) {
+    int mode = (int)((cur_pcw >> 16) & 3);
+    if (mode < 2) { add_tri_raw(a, b, c); return; }
+    float xmn = fminf(a->x, fminf(b->x, c->x)), xmx = fmaxf(a->x, fmaxf(b->x, c->x));
+    float ymn = fminf(a->y, fminf(b->y, c->y)), ymx = fmaxf(a->y, fmaxf(b->y, c->y));
+    int inside = xmn >= clip_x0 && xmx <= clip_x1 && ymn >= clip_y0 && ymx <= clip_y1;
+    int outside = xmx <= clip_x0 || xmn >= clip_x1 || ymx <= clip_y0 || ymn >= clip_y1;
+    if (mode == 3) { if (!inside) add_tri_raw(a, b, c); return; }
+    if (inside) { add_tri_raw(a, b, c); return; }
+    if (outside) return;
+    Vtx p0[9], p1[9]; int n = 3; p0[0] = *a; p0[1] = *b; p0[2] = *c;
+    n = clip_edge(p0, n, p1, 0, clip_x0, 1); n = clip_edge(p1, n, p0, 0, clip_x1, 0);
+    n = clip_edge(p0, n, p1, 1, clip_y0, 1); n = clip_edge(p1, n, p0, 1, clip_y1, 0);
+    for (int i = 1; i + 1 < n; i++) add_tri_raw(&p0[0], &p0[i], &p0[i + 1]);
+}
+static void add_tri_raw(const Vtx *a, const Vtx *b, const Vtx *c) {
     if (ntri >= MAXTRI) return;
     Tri *t = &tris[ntri++];
     t->v[0] = *a; t->v[1] = *b; t->v[2] = *c;
@@ -178,16 +225,18 @@ static void process_param(void) {
     int para = (pk[0] >> 29) & 7;
     switch (para) {
     case 0: ta_stat_eol++; in_strip = 0; sn = 0; list_open = 0; if (ta_eol_cb && !ta_threaded) ta_eol_cb(cur_list); break;           /* end of list: it closes whichever list the last header opened */
-    case 1: break;                                                  /* user tile clip (ignored) */
+    case 1: clip_x0 = (float)((pk[4] & 63) * 32u); clip_y0 = (float)((pk[5] & 15) * 32u);                    /* user tile clip (build 228) */
+            clip_x1 = (float)(((pk[6] & 63) + 1u) * 32u); clip_y1 = (float)(((pk[7] & 15) + 1u) * 32u); break;
     case 2: break;                                                  /* object list set */
     case 4: on_header(); break;                                     /* polygon / modifier-volume header */
     case 5: on_header(); break;                                     /* sprite header */
     case 7:
         if (is_modvol(cur_list)) break;          /* shadow / modifier volumes are not drawn by this test renderer */
         if (cur_vsize == 16 && ((cur_pcw >> 29) & 7) == 5) {
+            unsigned n0 = ntri;
             on_sprite_vertex();
-            /* sprite colors come from the header */
-            if (ntri >= 2) for (int k = 0; k < 2; k++) for (int j = 0; j < 3; j++) { tris[ntri - 1 - k].v[j].col = sprite_base_color; tris[ntri - 1 - k].v[j].off = sprite_off_color; }
+            /* sprite colors come from the header (build 228: every triangle the sprite produced - clipping can make more than 2) */
+            for (unsigned k = n0; k < ntri; k++) for (int j = 0; j < 3; j++) { tris[k].v[j].col = sprite_base_color; tris[k].v[j].off = sprite_off_color; }
         } else on_vertex();
         break;
     default: break;
@@ -259,7 +308,7 @@ static void ta_worker_loop(void) {
         unsigned k = rb_k[t & (RB_SLOTS - 1)];
         if (k == 0) ta_reset();
 #ifdef WPD_GPU
-        else if (k == 9) { gpu_frame(sl->w); ntri = 0; in_strip = 0; sn = 0; __atomic_add_fetch(&ta_frames_done, 1, __ATOMIC_RELEASE); }
+        else if (k == 9) { gpu_frame(sl->w); ntri = 0; in_strip = 0; sn = 0; clip_reset(); __atomic_add_fetch(&ta_frames_done, 1, __ATOMIC_RELEASE); }
 #endif
         else ta_feed(sl->w, k);
         t++;
@@ -816,7 +865,7 @@ void ta_render_frame(void) {
     int dump = (int)(frames_dumped + dump_pending) < maxf && render_count >= frame_from && ((render_count <= 3 && !frame_from) || (every > 0 && render_count % (unsigned)every == 0));
     { static int fast = -1; if (fast < 0) fast = getenv("FAST_SKIP_RASTER") != NULL;      /* debugging speed-up: draw only the renders that are saved as PNGs */
       static int extra; if (dump) extra = 6;            /* keep drawing a few renders after a saved one: the display shows the PNG a few vblanks later, from either buffer */
-      if (fast && !dump && extra <= 0) { ntri = 0; in_strip = 0; sn = 0; return; }
+      if (fast && !dump && extra <= 0) { ntri = 0; in_strip = 0; sn = 0; clip_reset(); return; }
       extra--; }
     for (int i = 0; i < W * H; i++) { color_buf[i] = 0xFF000000u; depth_buf[i] = 0.f; }
     {   /* background plane (ISP_BACKGND_T): an object in the parameter buffer, drawn behind everything; data is in the 32-bit view */
@@ -908,7 +957,7 @@ void ta_render_frame(void) {
         snprintf(dump_path, sizeof dump_path, "%s/frame_%04u.png", dir, render_count);
         dump_pending = 1; dump_tris = ntri; dump_px = px_drawn; dump_tex = px_tex; dump_for = render_count;
     }
-    ntri = 0; in_strip = 0; sn = 0;
+    ntri = 0; in_strip = 0; sn = 0; clip_reset();
 }
 
 

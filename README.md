@@ -47,6 +47,22 @@ the port needs.
 The memory card is emulated: your saves go to `ux0:data/wpd/vmu_A1.bin`, which is created the first
 time you play.
 
+### Optional: the downloadable moves
+
+Spike released 57 extra moves for this game as memory card downloads (FIREPROD.W00 to W56). If you have
+your own copies, as `.VMS` save files or inside 128 KB emulator memory card images (Flycast's
+`vmu_save_*.bin`, for example), the extractor can build them into the port so they are there from the
+start, with no memory card needed:
+
+```
+python extractor/wpd_extract.py --dlc "path/to/your move files"
+```
+
+This writes `wpd/dlc_moves.bin`; copy it to `ux0:data/wpd/`. (`--dlc` can also be added to the full
+extraction command.) Files are read in name order and the first one found for each move slot is used.
+The moves appear at the end of the move lists in Edit mode. Delete `dlc_moves.bin` to go back. These
+files are not included with the port.
+
 ## Controls and options
 
 | Vita | Dreamcast |
@@ -74,9 +90,12 @@ is open, and your choices are kept for the next start:
   hasn't happened since build 214, but its cause hasn't been found. If it happens, please send
   `ux0:data/wpd/bench.txt` (see [Reporting problems](#reporting-problems)).
 - **Frame rate** (stock 444 MHz):
+  - The Spike Dome drops to 30 fps in its busiest scenes (the game's own work is just over the 60 fps
+    budget there).
   - Entrances run at 20-30 fps. The Dreamcast also runs them at 30.
   - The Elimination team select and Edit Team screens run at 30-45 fps.
   - Battle Royales at high match speed (400% and up) run at about 35-40 fps.
+- The spotlight on the Spike Dome ramp sometimes flickers during entrances.
 - **Loading** a save from the memory card takes a few seconds.
 - The network mode (DreamPassport) can't connect to anything. Sega's servers are gone.
 

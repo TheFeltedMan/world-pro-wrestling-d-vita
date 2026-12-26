@@ -104,7 +104,7 @@ static void gpu_init(void) {
 }
 
 /* ---- texture cache ---- */
-typedef struct { uint32_t tcw, tsz, pal, gen, data; uint32_t page0, page1; GLuint id; unsigned used, checked; uint32_t par; } GpuTex;   /* checked: frame of the last validation; par: filter/clamp/flip bits applied */   /* data: hash of the source bytes */
+typedef struct { uint32_t tcw, tsz, pal, gen, data; uint32_t page0, page1; GLuint id; unsigned used, checked; uint32_t par; SceGxmTexture *gx; int ps; } GpuTex;   /* build 229: gx/ps = GPU palette texture (ps: palette slot, -1 none) */   /* checked: frame of the last validation; par: filter/clamp/flip bits applied */   /* data: hash of the source bytes */
 #define GPU_TEX_SLOTS 4096
 static GpuTex gpu_tex[GPU_TEX_SLOTS];
 static unsigned gpu_tex_count; static unsigned long gpu_tex_converted, gpu_tex_checked;
@@ -253,6 +253,62 @@ static GpuTex *gpu_texture_(uint32_t tcw, uint32_t tsp);
 static unsigned long gpu_tex_swizzled; static uint32_t *gpu_tex_swz;
 static inline uint32_t gpu_part1by1(uint32_t x) { x &= 0xFFFFu; x = (x ^ (x << 8)) & 0x00FF00FFu; x = (x ^ (x << 4)) & 0x0F0F0F0Fu;
     x = (x ^ (x << 2)) & 0x33333333u; x = (x ^ (x << 1)) & 0x55555555u; return x; }
+/* build 229: palette textures (formats 5 and 6) on the GPU's own palette hardware. The texture holds the 8-bit colour numbers
+   (P8, 1 byte per texel; 4-bit textures are widened to 8) and points at a 256-entry palette in GPU memory, so the GPU looks the
+   colours up itself. Was: every texel expanded to 32-bit colour on the drawing thread and uploaded at 4 bytes per texel - the
+   Spike Dome streams ~5 wrestler textures per frame through the same slots (8.9 ms per frame). A palette-only change now just
+   points the texture at another palette. gpu_debug.txt bit 2048 = the old path. Palettes live in a fixed pool of slots keyed by
+   (bank, contents); a slot is reused only when no texture has drawn with it for GPU_PAL_AGE frames. */
+#define GPU_PAL_SLOTS 256
+#define GPU_PAL_AGE 6u
+typedef struct { uint32_t key; unsigned used; uint32_t *mem; } GpuPal;
+static GpuPal gpu_pal[GPU_PAL_SLOTS];
+static unsigned gpu_pal_made, gpu_pal_tex, gpu_pal_relink, gpu_pal_full;
+static uint8_t *gpu_idx_buf;
+static uint32_t gpu_pal_key(uint32_t tcw, uint32_t pal) {
+    int fmt = (tcw >> 27) & 7; unsigned sel = (tcw >> 21) & 63; unsigned mk = fmt == 5 ? sel : 64u + (sel >> 4);
+    return (pal ^ (mk * 0x9E3779B1u)) | 1u;   /* never 0 (0 = free slot) */
+}
+static int gpu_pal_get(uint32_t tcw, uint32_t key) {    /* slot holding this palette, made if needed; -1 when the pool is busy */
+    unsigned h = key % GPU_PAL_SLOTS; int victim = -1; unsigned vage = 0;
+    for (unsigned k = 0; k < GPU_PAL_SLOTS; k++) {
+        GpuPal *p = &gpu_pal[(h + k) % GPU_PAL_SLOTS];
+        if (p->key == key && p->mem) { p->used = gpu_frames; return (int)((h + k) % GPU_PAL_SLOTS); }
+        unsigned age = p->key ? gpu_frames - p->used : 0xFFFFFFFFu;
+        if ((!p->key || age >= GPU_PAL_AGE) && age > vage) { vage = age; victim = (int)((h + k) % GPU_PAL_SLOTS); }
+    }
+    if (victim < 0) { gpu_pal_full++; return -1; }
+    GpuPal *p = &gpu_pal[victim];
+    if (!p->mem) { p->mem = (uint32_t *)vglMemalign(SCE_GXM_PALETTE_ALIGNMENT, 256 * 4); if (!p->mem) { gpu_pal_full++; return -1; } }
+    int fmt = (tcw >> 27) & 7; unsigned sel = (tcw >> 21) & 63, first = fmt == 5 ? sel * 16 : (sel & 0x30) * 16, n = fmt == 5 ? 16 : 256;
+    uint32_t tmp[256]; for (unsigned i = 0; i < 256; i++) tmp[i] = i < n ? gpu_rgba(pal_color(first + i)) : 0;
+    memcpy(p->mem, tmp, sizeof tmp);   /* one linear write into GPU memory */
+    p->key = key; p->used = gpu_frames; gpu_pal_made++;
+    return victim;
+}
+static void gpu_convert_idx(uint32_t tcw, unsigned w, unsigned h, uint8_t *out) {   /* same texels from the same bytes as gpu_convert_fast's palette loops */
+    if (!gpu_tw_x[1]) for (unsigned i = 0; i < 1024; i++) { uint32_t a = 0, b = 0;
+        for (int k = 0; k < 10; k++) { a |= ((i >> k) & 1u) << (2 * k + 1); b |= ((i >> k) & 1u) << (2 * k); }
+        gpu_tw_x[i] = a; gpu_tw_y[i] = b; }
+    int fmt = (tcw >> 27) & 7, mip = (tcw >> 31) & 1;
+    uint32_t base = (tcw & 0x1FFFFFu) * 8u;
+    unsigned lg = 0; while ((8u << lg) < w) lg++;
+    static const uint32_t mt[] = { 0x3, 0x4, 0x8, 0x18, 0x58, 0x158, 0x558, 0x1558, 0x5558, 0x15558, 0x55558 };
+    if (mip) { uint32_t o = mt[lg + 3 < 11 ? lg + 3 : 10]; base += (fmt == 6) ? o : o / 2; }
+    unsigned off[16]; for (unsigned i = 0; i < 16; i++) off[i] = ((i & 1u) | (((i >> 2) & 1u) << 1)) * w + (((i >> 1) & 1u) | (((i >> 3) & 1u) << 1));
+    for (unsigned by = 0; by < h; by += 4) { uint32_t ty = gpu_tw_y[by]; uint8_t *orow = out + by * w;
+        for (unsigned bx = 0; bx < w; bx += 4) { uint8_t *o = orow + bx;
+            if (fmt == 6) {
+                uint32_t s = (base + (gpu_tw_x[bx] | ty)) & 0x7FFFFFu; uint8_t sb[16];
+                if (s <= 0x800000u - 16u) memcpy(sb, tvram + s, 16); else for (unsigned j = 0; j < 16; j++) sb[j] = tvram[(s + j) & 0x7FFFFF];
+                for (unsigned j = 0; j < 16; j++) o[off[j]] = sb[j];
+            } else {
+                uint32_t s = (base + (gpu_tw_x[bx] | ty) / 2u) & 0x7FFFFFu; uint8_t sb[8];
+                if (s <= 0x800000u - 8u) memcpy(sb, tvram + s, 8); else for (unsigned j = 0; j < 8; j++) sb[j] = tvram[(s + j) & 0x7FFFFF];
+                for (unsigned j = 0; j < 8; j++) { o[off[2 * j]] = sb[j] & 15; o[off[2 * j + 1]] = sb[j] >> 4; }
+            }
+        } }
+}
 static GpuTex *gpu_texture_entry(uint32_t tcw, uint32_t tsp) { uint64_t t = sceKernelGetProcessTimeWide(); GpuTex *e = gpu_texture_(tcw, tsp); gpu_t_tex += sceKernelGetProcessTimeWide() - t; return e; }
 static GLuint gpu_texture(uint32_t tcw, uint32_t tsp) { GpuTex *e = gpu_texture_entry(tcw, tsp); return e ? e->id : 0; }
 static GpuTex *gpu_texture_(uint32_t tcw, uint32_t tsp) {
@@ -275,7 +331,14 @@ static GpuTex *gpu_texture_(uint32_t tcw, uint32_t tsp) {
     if (e->id && e->checked == gpu_frames) return e;     /* already validated this frame */
     uint32_t pal = gpu_pal_hash(tcw);
     uint32_t gen = gpu_tex_pages_gen(page0, page1);
-    if (e->id && e->pal == pal && e->gen >= gen) { e->used = e->checked = gpu_frames; return e; }
+    if (e->id && e->ps >= 0 && e->pal != pal) {          /* build 229: GPU palette texture, palette changed: the pixels may still be the same */
+        int ps = gpu_pal_get(tcw, gpu_pal_key(tcw, pal));
+        if (ps >= 0) { sceGxmTextureSetPalette(e->gx, gpu_pal[ps].mem); e->ps = ps; e->pal = pal; gpu_pal_relink++; }
+        else { glDeleteTextures(1, &e->id); e->id = 0; gpu_tex_count--; }   /* pool busy: remake below the old way */
+    }
+    if (e->id && e->pal == pal && e->gen >= gen) {
+        if (e->ps >= 0) { GpuPal *pp = &gpu_pal[e->ps]; if (pp->key == gpu_pal_key(tcw, pal)) pp->used = gpu_frames; else { e->pal = ~pal; return gpu_texture_(tcw, tsp); } }
+        e->used = e->checked = gpu_frames; return e; }
     /* pages written since: often a neighbour changed, not this texture - compare the bytes before converting again */
     uint64_t th0_ = sceKernelGetProcessTimeWide();
     uint32_t data = 2166136261u; { const uint32_t *q = (const uint32_t *)(tvram + (base & 0x7FFFFCu)); uint32_t nw = bytes / 4u;
@@ -288,11 +351,32 @@ static GpuTex *gpu_texture_(uint32_t tcw, uint32_t tsp) {
         data = (data ^ (data >> 15)) * 0x85EBCA6Bu; data ^= (d3 ^ (d3 >> 13)) * 0x9E3779B1u; }
     gpu_t_hash += sceKernelGetProcessTimeWide() - th0_;
     gpu_tex_checked++;
-    if (e->id && e->pal == pal && e->data == data) { e->gen = gen; e->used = e->checked = gpu_frames; return e; }
+    if (e->id && e->pal == pal && e->data == data) {
+        if (e->ps >= 0) { GpuPal *pp = &gpu_pal[e->ps]; if (pp->key == gpu_pal_key(tcw, pal)) pp->used = gpu_frames; else { glDeleteTextures(1, &e->id); e->id = 0; gpu_tex_count--; goto remake; } }
+        e->gen = gen; e->used = e->checked = gpu_frames; return e; }
+remake:;
     int why_ = !e->id ? 0 : (e->data == data ? 1 : 2);   /* build 167 */
     if (!gpu_tex_buf) gpu_tex_buf = (uint32_t *)malloc(1024 * 1024 * 4);
     { extern volatile uint32_t g_gpu_sub, g_gpu_where_tcw; g_gpu_sub = 2; g_gpu_where_tcw = tcw; }   /* converting */
     uint64_t tc0_ = sceKernelGetProcessTimeWide();
+    int ps_ = -1;
+    if ((fmt == 5 || fmt == 6) && !(gpu_dbg & 2048) && !gpu_conv_slow && w <= 1024 && h <= 1024) ps_ = gpu_pal_get(tcw, gpu_pal_key(tcw, pal));
+    if (ps_ >= 0) {
+        if (!gpu_idx_buf) gpu_idx_buf = (uint8_t *)malloc(1024 * 1024);
+        gpu_convert_idx(tcw, w, h, gpu_idx_buf);
+        uint64_t tc1_ = sceKernelGetProcessTimeWide(); gpu_t_conv += tc1_ - tc0_; gpu_cv_n[fmt]++; gpu_cv_tx[fmt] += w * h;
+        if (!e->id) { glGenTextures(1, &e->id); gpu_tex_count++; }
+        glBindTexture(GL_TEXTURE_2D, e->id);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_LUMINANCE, (GLsizei)w, (GLsizei)h, 0, GL_LUMINANCE, GL_UNSIGNED_BYTE, gpu_idx_buf);
+        SceGxmTexture *gx = vglGetGxmTexture(GL_TEXTURE_2D);
+        sceGxmTextureSetFormat(gx, SCE_GXM_TEXTURE_FORMAT_P8_ABGR);
+        sceGxmTextureSetPalette(gx, gpu_pal[ps_].mem);
+        uint64_t tu_ = sceKernelGetProcessTimeWide(); gpu_t_up += tu_ - tc1_; gpu_rm_n[why_]++; gpu_rm_us[why_] += tu_ - th0_;
+        e->tcw = tcw; e->tsz = tsz; e->pal = pal; e->gen = gen; e->data = data; e->page0 = page0; e->page1 = page1; e->used = e->checked = gpu_frames; e->par = 0xFFFFFFFFu;
+        e->gx = gx; e->ps = ps_; gpu_pal_tex++; gpu_tex_converted++;
+        return e;
+    }
+    e->ps = -1; e->gx = NULL;
     if (!gpu_convert_fast(tcw, tsp, w, h, gpu_tex_buf))
         for (unsigned y = 0; y < h; y++) for (unsigned x = 0; x < w; x++) gpu_tex_buf[y * w + x] = gpu_rgba(texel(tcw, tsp, (int)x, (int)y));
     uint64_t tc1_ = sceKernelGetProcessTimeWide(); gpu_t_conv += tc1_ - tc0_; gpu_cv_n[fmt]++; gpu_cv_tx[fmt] += w * h;
@@ -729,6 +813,8 @@ static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /
         for (int f = 0; f < 8; f++) if (gpu_cv_n[f]) VLOG( " fmt %d %.2f (%.0f texels each)", f, gpu_cv_n[f] / 300.0, (double)gpu_cv_tx[f] / gpu_cv_n[f]);
         VLOG( "%s\n", gpu_conv_slow ? " [per-texel palette loop]" : "");
         VLOG( "  texture remakes over 300 frames: new %lu (%.1f ms), palette changed only %lu (%.1f ms), pixels changed %lu (%.1f ms)\n", gpu_rm_n[0], gpu_rm_us[0] / 1000.0, gpu_rm_n[1], gpu_rm_us[1] / 1000.0, gpu_rm_n[2], gpu_rm_us[2] / 1000.0);
+        VLOG( "  GPU palette textures over 300 frames: %u made, %u palettes made, %u palette-only relinks, %u pool-busy fallbacks%s\n", gpu_pal_tex, gpu_pal_made, gpu_pal_relink, gpu_pal_full, (gpu_dbg & 2048) ? " [off: gpu_debug 2048]" : "");
+        gpu_pal_tex = gpu_pal_made = gpu_pal_relink = gpu_pal_full = 0;
         memset(gpu_rm_n, 0, sizeof gpu_rm_n); memset(gpu_rm_us, 0, sizeof gpu_rm_us); gpu_rm_slow = 0; gpu_t_hash = gpu_t_conv = gpu_t_up = 0; memset(gpu_cv_n, 0, sizeof gpu_cv_n); memset(gpu_cv_tx, 0, sizeof gpu_cv_tx);
         gpu_t_build = gpu_t_swap = gpu_t_tex = gpu_t_draws = 0; gpu_t_n = 0; }
     if (gpu_frames <= 3 || gpu_frames % 600 == 0)
