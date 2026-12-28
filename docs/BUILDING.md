@@ -35,6 +35,7 @@ its `eboot.bin` is identical to the release's.
 |---|---|---|
 | `src/gen/` | `lift.py`, then `loophook.py` and `ctxhook.py` | `1ST_READ.BIN` |
 | `src/natstrip.c` | `mknat.py` | the translation of 8C189E88 / 8C189B34 |
+| `src/natstrip_uv.c` | `mknat_uv.py` | the translation of 8C18DF24 / 8C18E2E0 |
 | `src/native_helpers.inc` | `mkhelpers.py` | the translation of seven graphics-library helpers |
 | `src/native_gen_spark.inc` | `spark_inline.py` | the translation of 8C032792 and its helpers |
 | `src/native_gen_crowd.inc` | `gen_inline.py`, `make_fast.py`, `crowd_post.py` | the translation of 8C046A74 and its helpers |

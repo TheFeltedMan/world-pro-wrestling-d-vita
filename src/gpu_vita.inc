@@ -466,7 +466,7 @@ static void ws_tile(Vtx *o) {                               /* widen and extend 
     for (int k = 0; k < 3; k++) { float nx = 320.0f + (o[k].x - 320.0f) * (960.0f / 725.0f); o[k].u += du * (nx - o[k].x); o[k].x = nx; }
 }
 int g_ws_backdrops = 1;                                     /* ux0:data/wpd/backdrops_off.txt: no custom backdrops */
-unsigned long g_ws_widened, g_ws_frames_back[8];
+unsigned long g_ws_widened, g_ws_frames_back[8], g_ws_offpic;
 static GLuint ws_back_tex(WsBack *b) {
     if (b->tried) return b->tex;
     b->tried = 1; char p[96]; snprintf(p, sizeof p, "ux0:data/wpd/borders/%s.rgb", b->file);
@@ -613,6 +613,58 @@ static void menu_draw(void) {
 }
 volatile uint32_t g_gpu_where, g_gpu_where_tcw, g_gpu_draws_done, g_gpu_sub, g_gpu_prog;   /* build 208: + texture step, progress counter */
 unsigned gpu_mem_free_kb(int ram) { return (unsigned)(vglMemFree(ram ? VGL_MEM_RAM : VGL_MEM_VRAM) >> 10); }   /* build 204: where the drawing thread is (hang report) */
+/* build 249: 16:9 - the scrolling "Fire Prowrestling D" banners of the team / army select screens (opaque list, texture identity
+   A54864E5, flat 2D) only cover the game's 640-wide picture and a little more, so in 16:9 they stopped short of the screen edges.
+   Each banner is a row of pieces that repeats: the period is the x distance between two pieces with the same texture coordinates
+   in the same row. Copies of the row's pieces, shifted by whole periods, are added right after the originals (same draw order)
+   wherever the 16:9 sides would otherwise have none. Rows with no repeat found get nothing added. */
+static const uint32_t ws_loop_sig[] = { 0xA54864E5u };
+unsigned long g_ws_loop_added;
+static int ws_loop_seen;   /* build 250: this frame has the banners (team / army select screens) */
+static const Tri *ws_loop(const Tri *tris, unsigned *pn) {
+    ws_loop_seen = 0;
+    static Tri *out; static unsigned *cand; static float *per; static uint32_t lt_tcw[8], lt_sig[8]; unsigned nlt = 0;
+    if (!out) { out = (Tri *)malloc(sizeof(Tri) * MAXTRI); cand = (unsigned *)malloc(sizeof(unsigned) * 256); per = (float *)malloc(sizeof(float) * 256); }
+    unsigned n = *pn, nc = 0;
+    for (unsigned i = 0; i < n && nc < 256; i++) { const Tri *t = &tris[i];
+        if (t->list != 0 || !(t->flags & 1)) continue;
+        float z = t->v[0].z; if (t->v[1].z != z || t->v[2].z != z || !(z >= 1.0f && z < 1e30f)) continue;
+        uint32_t sg = 0; int f = 0; for (unsigned q = 0; q < nlt; q++) if (lt_tcw[q] == t->tcw) { sg = lt_sig[q]; f = 1; }
+        if (!f) { sg = ws_sig(t->tcw); if (nlt < 8) { lt_tcw[nlt] = t->tcw; lt_sig[nlt] = sg; nlt++; } }
+        if (ws_in(ws_loop_sig, (int)(sizeof ws_loop_sig / 4), sg)) cand[nc++] = i; }
+    if (nc < 2) return tris;
+    ws_loop_seen = 1;
+    /* period of each candidate: the smallest x shift to another candidate with the same y and the same texture coordinates */
+    for (unsigned a = 0; a < nc; a++) { const Tri *t = &tris[cand[a]]; float best = 0.0f;
+        for (unsigned b = 0; b < nc; b++) { if (b == a) continue; const Tri *o = &tris[cand[b]]; if (o->tcw != t->tcw) continue;
+            float dx = o->v[0].x - t->v[0].x; int same = fabsf(dx) > 1.0f;
+            for (int k = 0; k < 3 && same; k++) same = fabsf(o->v[k].u - t->v[k].u) < 1e-4f && fabsf(o->v[k].v - t->v[k].v) < 1e-4f && fabsf(o->v[k].y - t->v[k].y) < 0.5f && fabsf((o->v[k].x - t->v[k].x) - dx) < 0.5f;
+            if (same && (best == 0.0f || fabsf(dx) < best)) best = fabsf(dx); }
+        per[a] = best; }
+    for (unsigned a = 0; a < nc; a++) if (per[a] == 0.0f) {   /* a piece with no twin on screen: the period of its row */
+        const Tri *t = &tris[cand[a]]; float y0 = fminf(t->v[0].y, fminf(t->v[1].y, t->v[2].y)), y1 = fmaxf(t->v[0].y, fmaxf(t->v[1].y, t->v[2].y));
+        for (unsigned b = 0; b < nc; b++) { if (per[b] == 0.0f) continue; const Tri *o = &tris[cand[b]]; if (o->tcw != t->tcw) continue;
+            float o0 = fminf(o->v[0].y, fminf(o->v[1].y, o->v[2].y)), o1 = fmaxf(o->v[0].y, fmaxf(o->v[1].y, o->v[2].y));
+            if (fabsf(o0 - y0) < 0.5f && fabsf(o1 - y1) < 0.5f) { per[a] = per[b]; break; } } }
+    unsigned m = 0, c = 0;
+    for (unsigned i = 0; i < n && m < MAXTRI; i++) {
+        out[m] = tris[i];
+        if (c < nc && cand[c] == i) {
+            float P = per[c]; out[m].flags |= 0x80; m++;   /* (0x80: kept in 16:9, never dropped as off-picture) */
+            if (P >= 32.0f) for (int k = -4; k <= 4; k++) { if (!k) continue;
+                float dx = P * (float)k; const Tri *t = &tris[i];
+                float mn = fminf(t->v[0].x, fminf(t->v[1].x, t->v[2].x)) + dx, mx = fmaxf(t->v[0].x, fmaxf(t->v[1].x, t->v[2].x)) + dx;
+                if (mx <= -110.0f || mn >= 750.0f) continue;                       /* not in the 16:9 picture */
+                int have = 0;                                                        /* a piece already there */
+                for (unsigned b = 0; b < nc && !have; b++) { const Tri *o = &tris[cand[b]]; if (o->tcw != t->tcw) continue;
+                    have = fabsf(o->v[0].x - (t->v[0].x + dx)) < 1.0f && fabsf(o->v[0].y - t->v[0].y) < 0.5f && fabsf(o->v[0].u - t->v[0].u) < 1e-4f && fabsf(o->v[0].v - t->v[0].v) < 1e-4f; }
+                if (have || m >= MAXTRI) continue;
+                out[m] = *t; out[m].flags |= 0x80; for (int q = 0; q < 3; q++) out[m].v[q].x += dx; m++; g_ws_loop_added++; }
+            c++;
+        } else m++;
+    }
+    *pn = m; return out;
+}
 static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /* drawing thread; snap: ISP_FEED_CFG, PT_ALPHA_REF, background regs */
     g_gpu_where = 1; g_gpu_sub = 0;
     if (!gpu_ready) { gpu_init(); if (g_ws_backdrops) ws_preload(); }   /* build 198: backdrops loaded during start-up */
@@ -625,6 +677,10 @@ static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /
     uint64_t t0 = sceKernelGetProcessTimeWide();
     gpu_frames++;
     if (!gpu_vtx) { gpu_vtx = (Vtx *)malloc(sizeof(Vtx) * 3 * MAXTRI); gpu_order = (unsigned *)malloc(sizeof(unsigned) * MAXTRI); }
+    ws_loop_seen = 0; if (g_widescreen && !(gpu_dbg & 4096)) tris = ws_loop(tris, &ntri);   /* build 249 (gpu_debug bit 4096: off) */
+    /* build 250/251: on those screens the wrestler sprites (translucent list, palette textures) that scroll in and out at the sides are
+       cut at the game's 640-wide picture, as on a Dreamcast; the background (incl. its translucent swirl layers) and the banners still fill 16:9 */
+    int ws_clip_l2 = g_widescreen && ws_loop_seen;
     /* pass order: opaque (0), punch-through (4), translucent (2); translucent sorted far to near when auto-sort is on */
     unsigned n = 0;
     unsigned tr0;
@@ -685,6 +741,16 @@ static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /
             else if (ws_in(ws_edge_sig, (int)(sizeof ws_edge_sig / 4), sg)) { ws_tile(&gpu_vtx[3 * kk]); gpu_st[kk].tsp |= 3u << 15; gpu_st[kk].flags |= 0x80; g_ws_widened++; }
             else if (!((st->tsp >> 16) & 1) && ws_repeats(&gpu_vtx[3 * kk])) { ws_tile(&gpu_vtx[3 * kk]); gpu_st[kk].flags |= 0x80; g_ws_widened++; } }   /* build 196: a pattern the picture already repeats across its width (the FPD tiles of the belt editor) continues */   /* u extended, clamped: the edge texels fill the sides */
         if (ws_b >= 0) g_ws_frames_back[ws_b]++;
+    }
+    if (g_widescreen) for (unsigned k = 0; k < n; k++) {   /* build 248: 2D pieces the game parks just off its 640-wide picture (the
+            next name plate on the team select) were never visible on a Dreamcast; 16:9 would show them, so they are dropped.
+            Only flat 2D (all three depths equal, in the game's overlay range 1/w >= 1) lying wholly left of 0 or right of 640, and
+            never a layer widened above; 3D (the side views in matches) is untouched. */
+        if (gpu_st[k].flags & 0x80) continue;
+        Vtx *o = &gpu_vtx[3 * k]; float z = o[0].z;
+        if (o[1].z != z || o[2].z != z || !(z >= 1.0f && z < 1e30f)) continue;
+        float mn = fminf(o[0].x, fminf(o[1].x, o[2].x)), mx = fmaxf(o[0].x, fmaxf(o[1].x, o[2].x));
+        if (mx <= 0.0f || mn >= 640.0f) { o[1] = o[0]; o[2] = o[0]; g_ws_offpic++; }   /* degenerate: nothing is drawn */
     }
     ws_plane_keep = ws_b >= 0; g_gpu_where = 11;
     glViewport(0, 0, GPU_SCREEN_W, GPU_SCREEN_H);
@@ -764,7 +830,7 @@ static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /
         if (memcmp(mode, st_mode, sizeof mode)) { glUniform4fv(gpu_u_mode, 1, mode); memcpy(st_mode, mode, sizeof mode); }
         float off = (gpu_dbg & 2) ? 2.0f : (t->flags & 4) ? 1.0f : 0.0f;
         if (off != st_off) { glUniform1f(gpu_u_off, off); st_off = off; }
-        if (ws_clip_rest) { int sc = !(t->flags & 0x80); if (sc != st_sc) { if (sc) glScissor((GPU_SCREEN_W - 725) / 2, 0, 725, GPU_SCREEN_H); else glScissor(0, 0, GPU_SCREEN_W, GPU_SCREEN_H); st_sc = sc; } }   /* build 197: only the widened layers reach past 4:3 */
+        if (ws_clip_rest || ws_clip_l2) { int sc = ws_clip_rest ? !(t->flags & 0x80) : (t->list == 2 && !(t->flags & 0x80) && (((t->tcw >> 27) & 7u) == 5u || ((t->tcw >> 27) & 7u) == 6u));   /* build 251: only the palette sprites (wrestlers, names), not the translucent swirl layers */ if (sc != st_sc) { if (sc) glScissor((GPU_SCREEN_W - 725) / 2, 0, 725, GPU_SCREEN_H); else glScissor(0, 0, GPU_SCREEN_W, GPU_SCREEN_H); st_sc = sc; } }   /* build 197: only the widened layers reach past 4:3 */
         g_gpu_where = 16; g_gpu_prog++; glDrawArrays(GL_TRIANGLES, (GLint)(3 * k), (GLsizei)(3 * (e - k))); g_gpu_where = 17; g_gpu_sub = 0;
         if (shot && gpu_shot_txt) {
             float y0 = 1e9f, y1 = -1e9f; for (unsigned q = 3 * k; q < 3 * e; q++) { if (gpu_vtx[q].y < y0) y0 = gpu_vtx[q].y; if (gpu_vtx[q].y > y1) y1 = gpu_vtx[q].y; }
@@ -813,6 +879,7 @@ static void gpu_draw(const Tri *tris, unsigned ntri, const uint32_t *snap) {   /
         for (int f = 0; f < 8; f++) if (gpu_cv_n[f]) VLOG( " fmt %d %.2f (%.0f texels each)", f, gpu_cv_n[f] / 300.0, (double)gpu_cv_tx[f] / gpu_cv_n[f]);
         VLOG( "%s\n", gpu_conv_slow ? " [per-texel palette loop]" : "");
         VLOG( "  texture remakes over 300 frames: new %lu (%.1f ms), palette changed only %lu (%.1f ms), pixels changed %lu (%.1f ms)\n", gpu_rm_n[0], gpu_rm_us[0] / 1000.0, gpu_rm_n[1], gpu_rm_us[1] / 1000.0, gpu_rm_n[2], gpu_rm_us[2] / 1000.0);
+        if (g_widescreen) { VLOG( "  16:9: %lu off-picture 2D triangles dropped, %lu banner pieces added over 300 frames\n", g_ws_offpic, g_ws_loop_added); g_ws_offpic = 0; g_ws_loop_added = 0; }   /* build 248 */
         VLOG( "  GPU palette textures over 300 frames: %u made, %u palettes made, %u palette-only relinks, %u pool-busy fallbacks%s\n", gpu_pal_tex, gpu_pal_made, gpu_pal_relink, gpu_pal_full, (gpu_dbg & 2048) ? " [off: gpu_debug 2048]" : "");
         gpu_pal_tex = gpu_pal_made = gpu_pal_relink = gpu_pal_full = 0;
         memset(gpu_rm_n, 0, sizeof gpu_rm_n); memset(gpu_rm_us, 0, sizeof gpu_rm_us); gpu_rm_slow = 0; gpu_t_hash = gpu_t_conv = gpu_t_up = 0; memset(gpu_cv_n, 0, sizeof gpu_cv_n); memset(gpu_cv_tx, 0, sizeof gpu_cv_tx);

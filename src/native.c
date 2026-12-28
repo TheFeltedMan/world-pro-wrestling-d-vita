@@ -27,6 +27,8 @@ int sh4_sq_ta_range(uint32_t a0, uint32_t a1); void sh4_ta_put8(const uint32_t *
 static inline uint32_t fbits_(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 #define SQWF(a, v) do { uint32_t a_ = (a); if (fastq && (a_ & 0xFC000000u) == 0xE0000000u) sh4_sq[(a_ >> 5) & 1][(a_ >> 2) & 7] = fbits_(v); else wrfb(m, a_, (v)); } while (0)
 #define SQW32(a, v) do { uint32_t a_ = (a); if (fastq && (a_ & 0xFC000000u) == 0xE0000000u) sh4_sq[(a_ >> 5) & 1][(a_ >> 2) & 7] = (v); else wr32b(m, a_, (v)); } while (0)
+#include <stdio.h>
+#include <stdlib.h>
 #define PREFQ(a) do { uint32_t a_ = (a); if (fastq && (a_ & 0xFC000000u) == 0xE0000000u && (a_ & 0x03FFFFE0u) < 0x00800000u) sh4_ta_put8(sh4_sq[(a_ >> 5) & 1]); else sh4_pref(c, a_); } while (0)
 #include <stdlib.h>
 #include <stdio.h>
@@ -1278,6 +1280,12 @@ int ovr_8c013822(SH4 *c) {
    x scale, y scale, x offset, y offset. Per vertex: position and normal through XMTRX (ftrv), 1/w, screen x/y, and a 32-byte record
    {z, x, y, 1/w, color, -, normal x, normal y}. Returns R0 = number of vertices with w <= 1. Single-size float moves only. */
 unsigned long g_vtx_calls, g_vtx_verts, g_vtx_hist[4], g_strip_calls, g_strip_strips, g_strip_verts;   /* build 105: statistics (Vita profile) */
+static int vsq_off(void) { static int off = -1; if (off < 0) { off = getenv("VSQ_OFF") != NULL;
+#ifdef __vita__
+    { FILE *f = fopen("ux0:data/wpd/vsq_off.txt", "r"); if (f) { off = 1; fclose(f); } }
+#endif
+    } return off; }
+static inline uint32_t f2u_(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
 int ovr_8c190578(SH4 *c) {
     if (!native_enabled() || (c->fpscr & FPSCR_SZ)) return 0;
     uint8_t *m = g_ram;
@@ -1309,6 +1317,53 @@ int ovr_8c190578(SH4 *c) {
 #define VWF(a, v) do { if (fv_) { float f_ = (v); memcpy(m + ((a) & RAM_MASK), &f_, 4); } else wrfb(m, (a), (v)); } while (0)
 #define VW32(a, v) do { if (fv_) { uint32_t u_ = (v); memcpy(m + ((a) & RAM_MASK), &u_, 4); } else wr32b(m, (a), (v)); } while (0)
 #define VPREF(a) do { if (!fv_) sh4_pref(c, (a)); } while (0)
+    /* build 234: destination in the store queues (the records go through them to main RAM or the polygon port) and source in plain
+       RAM: the 7 words go into the queue as the translation stores them, then the block is sent as sq_flush would send it -
+       to RAM in one copy or to the polygon port - without the per-word address checks. VSQ_OFF=1 / vsq_off.txt turns it off. */
+    int sqm = 0; uint32_t qb[2] = {0, 0};
+    if (!fv && !vsq_off()) {
+        uint32_t so = r3 & RAM_MASK, sl = 28u * r1;
+        if (r1 < 0x100000u && !(r2 & 31u) && IS_RAM(r3) && so + sl <= 0x1000000u) {
+            uint32_t e = r2 + 32u * (r1 - 1u);
+            if (sh4_sq_ta_range(r2, e)) sqm = 2; else if (sh4_sq_ram_bases(r2, e, qb)) sqm = 1;
+        }
+    }
+    if (sqm) {
+    int gen_ = 0;
+    for (;;) {
+        float a_, b_, c_; memcpy(&a_, m + (r3 & RAM_MASK), 4); memcpy(&b_, m + ((r3 + 4u) & RAM_MASK), 4); memcpy(&c_, m + ((r3 + 8u) & RAM_MASK), 4);
+        { const float d_ = 1.0f; r3 += 12u;
+          f4 = x0*a_+x4*b_+x8*c_+x12*d_; f5 = x1*a_+x5*b_+x9*c_+x13*d_; f6 = x2*a_+x6*b_+x10*c_+x14*d_; f7 = x3*a_+x7*b_+x11*c_+x15*d_; }
+        memcpy(&a_, m + (r3 & RAM_MASK), 4); memcpy(&b_, m + ((r3 + 4u) & RAM_MASK), 4); memcpy(&c_, m + ((r3 + 8u) & RAM_MASK), 4);
+        { const float d_ = 0.0f; r3 += 12u;
+          f8 = x0*a_+x4*b_+x8*c_+x12*d_; f9 = x1*a_+x5*b_+x9*c_+x13*d_; f10 = x2*a_+x6*b_+x10*c_+x14*d_; f11 = x3*a_+x7*b_+x11*c_+x15*d_; }
+        memcpy(&r4, m + (r3 & RAM_MASK), 4); r3 += 4u;
+        f7 = 1.0f; r5 += 0x1Cu; f7 /= f6;
+        uint32_t *q_ = sh4_sq[(r2 >> 5) & 1];
+        q_[0] = f2u_(f6);
+        f5 *= f1; q_[7] = f2u_(f9);
+        f4 *= f0; q_[6] = f2u_(f8);
+        f5 *= f7; f10 = 1.0f; f4 *= f7;
+        if (!(f6 > f10)) r6++;
+        q_[4] = r4;
+        f5 += f3; q_[3] = f2u_(f7);
+        f4 += f2; q_[2] = f2u_(f5);
+        r1--;
+        q_[1] = f2u_(f4);
+        r7 += 0x20u;
+        if (gen_) sh4_sq_flush(r2 + 4u);
+        else if (sqm == 2) sh4_ta_put8(q_);
+        else { memcpy(m + ((qb[(r2 >> 5) & 1] | (r2 & 0x03FFFFE0u)) & RAM_MASK), q_, 32); g_sq_flushes++; }
+        r2 += 0x20u;
+        if (r1 == 0) break;
+        if (SH4_POLL_DUE()) { F[0] = f0; F[1] = f1; F[2] = f2; F[3] = f3; F[4] = f4; F[5] = f5; F[6] = f6; F[7] = f7; F[8] = f8; F[9] = f9; F[10] = f10; F[11] = f11;
+                              c->r[1] = r1; c->r[2] = r2; c->r[3] = r3; c->r[4] = r4; c->r[5] = r5; c->r[6] = r6; c->r[7] = r7; c->t = 0; sh4_irq_poll(c);
+                              F = c->fp[c->frb];
+                              {   /* an interrupt handler may have changed the queue targets: check again, else send block by block */
+                                  uint32_t e = r2 + 32u * (r1 - 1u);
+                                  if (sqm == 2 ? !sh4_sq_ta_range(r2, e) : !sh4_sq_ram_bases(r2, e, qb)) gen_ = 1; } }
+    }
+    } else
     if (fv) { const int fv_ = 1;
     for (;;) {
         { float a_ = VRF(r3), b_ = VRF(r3 + 4u), c_ = VRF(r3 + 8u), d_ = 1.0f; r3 += 12u;
@@ -1701,6 +1756,7 @@ int ovr_8c046a74(SH4 *c) {
    through XMTRX, d = (scaled factor) . normal, 1/w, screen x/y, and a 32-byte record {z, x, y, 1/w, d, d^17, normal x,
    normal y}. Returns R0 = number of vertices with w < 1. Same memory traffic, interrupt checks (with the registers the
    translation holds there) and final registers as the translation. Single-size float moves only. B58_OFF=1 turns it off. */
+unsigned long g_b58_mode[3];   /* build 243: 8C190B58 calls by path: 0 general, 1 store queue->RAM, 2 store queue->polygon port */
 int ovr_8c190b58(SH4 *c) {
     static int off = -1; if (off < 0) off = getenv("B58_OFF") != NULL;
     if (off || !native_enabled() || (c->fpscr & FPSCR_SZ)) return 0;
@@ -1728,6 +1784,61 @@ int ovr_8c190b58(SH4 *c) {
     const float x0 = X[0], x1 = X[1], x2 = X[2], x3 = X[3], x4 = X[4], x5 = X[5], x6 = X[6], x7 = X[7],
                 x8 = X[8], x9 = X[9], x10 = X[10], x11 = X[11], x12 = X[12], x13 = X[13], x14 = X[14], x15 = X[15];
     float f1, f2, f3, f4, f5, f6, f7;
+    /* build 243: destination in the store queues and source in plain RAM (as for 8C190578 in build 234): the 8 words go into the
+       queue as the translation stores them, then the block is sent the way sq_flush would send it - to RAM in one copy or to the
+       polygon port - without the per-word address checks. Targets re-checked after every interrupt check. vsq_off.txt = off. */
+    int sqm = 0, gen_ = 0; uint32_t qb[2] = {0, 0};
+    if (!vsq_off() && r1 < 0x100000u && !(r2 & 31u) && IS_RAM(r3) && (r3 & RAM_MASK) + 24u * r1 <= 0x1000000u && IS_RAM(r5)) {
+        uint32_t e_ = r2 + 32u * (r1 - 1u);
+        if (sh4_sq_ta_range(r2, e_)) sqm = 2; else if (sh4_sq_ram_bases(r2, e_, qb)) sqm = 1;
+    }
+    g_b58_mode[sqm]++;
+#define B58RF(a) ({ float f_; memcpy(&f_, m + ((a) & RAM_MASK), 4); f_; })
+#define B58WF(a, v) do { uint32_t u_; float v_ = (v); memcpy(&u_, &v_, 4); sh4_sq[((a) >> 5) & 1][((a) >> 2) & 7] = u_; } while (0)
+#define B58SEND(a) do { uint32_t a_ = (a); if (gen_) sh4_sq_flush(a_); else if (sqm == 2) sh4_ta_put8(sh4_sq[(a_ >> 5) & 1]); \
+                        else { memcpy(m + ((qb[(a_ >> 5) & 1] | (a_ & 0x03FFFFE0u)) & RAM_MASK), sh4_sq[(a_ >> 5) & 1], 32); g_sq_flushes++; } } while (0)
+    if (sqm) {
+    for (;;) {
+        { float a_ = B58RF(r3), b_ = B58RF(r3 + 4u), c_ = B58RF(r3 + 8u), d_ = 1.0f; r3 += 12u;
+          f4 = x0*a_+x4*b_+x8*c_+x12*d_; f5 = x1*a_+x5*b_+x9*c_+x13*d_; f6 = x2*a_+x6*b_+x10*c_+x14*d_; f7 = x3*a_+x7*b_+x11*c_+x15*d_; }
+        { float a_ = B58RF(r3), b_ = B58RF(r3 + 4u), c_ = B58RF(r3 + 8u), d_ = 0.0f; r3 += 12u;
+          f0 = x0*a_+x4*b_+x8*c_+x12*d_; f1 = x1*a_+x5*b_+x9*c_+x13*d_; f2 = x2*a_+x6*b_+x10*c_+x14*d_; f3 = x3*a_+x7*b_+x11*c_+x15*d_; }
+        r5 += 0x18u;   /* (a pref of plain RAM does nothing) */
+        B58WF(r2, f6);
+        r2 += 0x20u;
+        r2 -= 4u; B58WF(r2, f1);
+        f3 = f12*f0+f13*f1+f14*f2+f15*f3;
+        r2 -= 4u; B58WF(r2, f0);
+        f0 = 1.0f; f0 /= f6;
+        f1 = f10; r2 += 0xFFFFFFFCu; f2 = f11; f7 = 1.0f;
+        f5 *= f9; t = (f7 > f6); f7 = f3; f4 *= f8;
+        r2 -= 4u; B58WF(r2, f3);
+        f7 *= f7;
+        { uint32_t t1_ = r0 + r6, t0_ = r0; r0 = t1_ + t; t = (t0_ > t1_); if (t1_ > r0) t = 1; }
+        f7 *= f7;
+        f2 = f0*f5+f2;
+        r2 -= 4u; B58WF(r2, f0);
+        f7 *= f7;
+        r2 -= 4u; B58WF(r2, f2);
+        f1 = f0*f4+f1;
+        r1--; t = (r1 == 0);
+        r2 -= 4u; B58WF(r2, f1);
+        f7 *= f7; f7 *= f3;
+        r2 += 0x10u; B58WF(r2, f7);
+        r7 += 0x20u; B58SEND(r2);
+        r2 += 0x0Cu;
+        if (t) break;
+        if (SH4_POLL_DUE()) {
+            F[0] = f0; F[1] = f1; F[2] = f2; F[3] = f3; F[4] = f4; F[5] = f5; F[6] = f6; F[7] = f7; F[8] = f8; F[9] = f9; F[10] = f10; F[11] = f11;
+            F[12] = f12; F[13] = f13; F[14] = f14; F[15] = f15;
+            c->r[0] = r0; c->r[1] = r1; c->r[2] = r2; c->r[3] = r3; c->r[4] = r4; c->r[5] = r5; c->r[6] = r6; c->r[7] = r7; c->r[15] = sp; c->t = t;
+            sh4_irq_poll(c);
+            F = c->fp[c->frb]; X = c->fp[c->frb ^ 1];
+            {   /* an interrupt handler may have changed the queue targets: check again, else send block by block */
+                uint32_t e_ = r2 + 32u * (r1 - 1u); if (sqm == 2 ? !sh4_sq_ta_range(r2, e_) : !sh4_sq_ram_bases(r2, e_, qb)) gen_ = 1; }
+        }
+    }
+    } else {
     for (;;) {
         { float a_ = rdfb(m, r3), b_ = rdfb(m, r3 + 4u), c_ = rdfb(m, r3 + 8u), d_ = 1.0f; r3 += 12u;
           f4 = x0*a_+x4*b_+x8*c_+x12*d_; f5 = x1*a_+x5*b_+x9*c_+x13*d_; f6 = x2*a_+x6*b_+x10*c_+x14*d_; f7 = x3*a_+x7*b_+x11*c_+x15*d_; }
@@ -1766,6 +1877,10 @@ int ovr_8c190b58(SH4 *c) {
             F = c->fp[c->frb]; X = c->fp[c->frb ^ 1];
         }
     }
+    }
+#undef B58RF
+#undef B58WF
+#undef B58SEND
     F[0] = f0; F[1] = f1; F[2] = f2; F[3] = f3; F[4] = f4; F[5] = f5; F[6] = f6; F[7] = f7; F[8] = f8; F[9] = f9; F[10] = f10; F[11] = f11;
     F[12] = rdfb(m, sp); F[13] = rdfb(m, sp + 4u); F[14] = rdfb(m, sp + 8u); F[15] = rdfb(m, sp + 12u);   /* popped, as the original */
     c->r[0] = r0; c->r[1] = r1; c->r[2] = r2; c->r[3] = r3; c->r[4] = r4; c->r[5] = r5; c->r[6] = r6; c->r[7] = r7; c->t = t;
@@ -1859,3 +1974,4 @@ int ovr_8c03e3d8(SH4 *c) {
     printf("DLC moves: %u moves (%u bytes) from %s\n", n, (unsigned)h.used, f);
     return 0;
 }
+

@@ -3,6 +3,7 @@ src/gen/
 src/arm7_nat.c
 src/arm7_hand_tab.h
 src/natstrip.c
+src/natstrip_uv.c
 src/native_helpers.inc
 src/native_gen_spark.inc
 src/native_gen_crowd.inc

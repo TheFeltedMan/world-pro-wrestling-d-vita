@@ -684,8 +684,21 @@ void sh4_pal_wr32(uint32_t a, uint32_t v) {
 }
 void sh4_ta_put8(const uint32_t *w) { g_sq_flushes++; ta_batch_put8(w); g_ta_words += 8; }
 
+static int qacr_noflush(void) {   /* build 239: on unless env QACR_FLUSH (PC) or ux0:data/wpd/qacr_flush.txt (Vita) */
+    static int on = -1;
+    if (on < 0) { on = getenv("QACR_FLUSH") == NULL;
+#ifdef __vita__
+        { FILE *f = fopen("ux0:data/wpd/qacr_flush.txt", "r"); if (f) { on = 0; fclose(f); } }
+#endif
+    }
+    return on;
+}
 static void hw_write(uint32_t a, uint32_t v, int size) {
-    ta_batch_flush();
+    /* build 239: a write to QACR0/1 (the store queues' target areas, SH-4 on-chip) cannot observe or reorder the polygon stream -
+       blocks already batched were routed when they were flushed from the queue - so it no longer hands the batch over. The quad
+       sender 8C163978 writes both on every call, which cut the 64-block batches (build 148) to ~5 blocks. The batch still goes
+       before every other hardware access and every interrupt check, so list-end interrupts are raised at the same points. */
+    if (!((a == 0xFF000038u || a == 0xFF00003Cu) && qacr_noflush())) ta_batch_flush();
     g_hw_writes++; wr_region[(a & 0x1FFFFFFFu) >> 20]++;
     uint32_t p = phys(a);
     if (!((p >= 0x04000000u && p < 0x04800000u) || (p >= 0x05000000u && p < 0x05800000u) || (p >= 0x00800000u && p < 0x00A00000u)))

@@ -4,6 +4,7 @@
 These files are translated from the game's own code, so they are not in the repository:
   src/gen/                 the whole game program as C (lift.py, then the loop and task-switch hooks)
   src/natstrip.c           native culled strip senders (mknat.py)
+  src/natstrip_uv.c        native textured culled strip senders (mknat_uv.py)
   src/native_helpers.inc   inline copies of graphics-library helpers (mkhelpers.py)
   src/native_gen_spark.inc native cage spark builder (spark_inline.py)
   src/native_gen_crowd.inc native crowd sprite items (gen_inline.py, make_fast.py, crowd_post.py)
@@ -29,7 +30,7 @@ import tempfile
 HERE = os.path.dirname(os.path.abspath(__file__))
 REGION_PARENTS = '8C0463D0,8C046A74,8C0472D8,8C04A978,8C165DC0'
 # the functions the generated natives are made from: translated as plain code (not replaced) for steps 2-4
-SOURCE_FUNCS = ('8C0B6220', '8C166A90', '8C161CF0', '8C032792', '8C046A74', '8C189E88', '8C189B34')
+SOURCE_FUNCS = ('8C0B6220', '8C166A90', '8C161CF0', '8C032792', '8C046A74', '8C189E88', '8C189B34', '8C18DF24', '8C18E2E0')
 SPARK_FUNCS = ('8c032792', '8c161b78', '8c161b38', '8c1622e4', '8c161cf0', '8c166a90')
 GEN_HDR = {
     'native_gen_spark.inc': "/* native_gen_spark.inc - GENERATED (spark/inline.py) from the game's own translated code: not part of the public source.\n"
@@ -119,10 +120,12 @@ def main():
                 o.write(line)
     run([tool('lift.py'), prog, os.path.join(work, 'gen'), '150', tool('known_targets.txt'), ovr], env=env)
 
-    print('3/5  natstrip.c, native_helpers.inc and native_gen_spark.inc')
+    print('3/5  natstrip.c, natstrip_uv.c, native_helpers.inc and native_gen_spark.inc')
     run([tool('mkhelpers.py'), os.path.join(work, 'gen')], out=os.path.join(src, 'native_helpers.inc'))
     g19 = next(g for g in sorted(glob.glob(work + '/gen/gen_*.c')) if 'static void f_8c189e88_z(SH4' in open(g).read())
     run([tool('mknat.py'), g19, '8C189E88', '8C189B34'], out=os.path.join(src, 'natstrip.c'))
+    guv = next(g for g in sorted(glob.glob(work + '/gen/gen_*.c')) if 'static void f_8c18df24_z(SH4' in open(g).read())
+    run([tool('mknat_uv.py'), guv, '8C18DF24', '8C18E2E0'], out=os.path.join(src, 'natstrip_uv.c'))
     for a in SPARK_FUNCS:
         open(os.path.join(work, f'f{a[2:]}.c'), 'w').write(func_text(work + '/gen', a))
     sp = os.path.join(work, 'spark.inc')

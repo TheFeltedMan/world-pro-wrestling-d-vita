@@ -90,10 +90,9 @@ is open, and your choices are kept for the next start:
   hasn't happened since build 214, but its cause hasn't been found. If it happens, please send
   `ux0:data/wpd/bench.txt` (see [Reporting problems](#reporting-problems)).
 - **Frame rate** (stock 444 MHz):
-  - The Spike Dome drops to 30 fps in its busiest scenes (the game's own work is just over the 60 fps
-    budget there).
+  - The Spike Dome sometimes dips into the 50s in its busiest scenes at high match speed.
   - Entrances run at 20-30 fps. The Dreamcast also runs them at 30.
-  - The Elimination team select and Edit Team screens run at 30-45 fps.
+  - The Elimination team select runs at 52-60 fps; the Edit Team wrestler select at 33-40 fps.
   - Battle Royales at high match speed (400% and up) run at about 35-40 fps.
 - The spotlight on the Spike Dome ramp sometimes flickers during entrances.
 - **Loading** a save from the memory card takes a few seconds.

@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-GENERATED = re.compile(r'^src/(gen/|arm7_nat\.c$|arm7_hand_tab\.h$|natstrip\.c$|native_helpers\.inc$|native_gen_)')
+GENERATED = re.compile(r'^src/(gen/|arm7_nat\.c$|arm7_hand_tab\.h$|natstrip\.c$|natstrip_uv\.c$|native_helpers\.inc$|native_gen_)')
 GAME_NAME = re.compile(r'(\.(bin|cue|gdi|cdi|chd|iso|vpk|tga)$)|(^|/)(1ST_READ|SBL|track\d\d)', re.I)
 
 
